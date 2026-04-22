@@ -38,6 +38,9 @@ _BYTES_PER_MB = 1024 * 1024
 _DEFAULT_MEMORY_PERCENT = 0.20  # 20% of available RAM
 _MIN_MEMORY_BYTES = 100 * _BYTES_PER_MB  # Minimum 100MB
 _MAX_ENTRIES_FALLBACK = 50  # Fallback if memory detection fails
+# Bump this when the cache on-disk format or KV semantics change.
+# Loading a cache with a different version is rejected automatically.
+_CACHE_PERSIST_VERSION = 3
 
 
 def _get_available_memory() -> int:
@@ -111,6 +114,15 @@ def estimate_kv_cache_memory(cache: list[Any]) -> int:
             keys, values = layer_cache["state"]
             total_bytes += _array_memory(keys)
             total_bytes += _array_memory(values)
+        # Handle QuantizedKVCache: keys/values are tuples of (data, scales, biases)
+        elif hasattr(layer_cache, "keys") and isinstance(
+            getattr(layer_cache, "keys", None), (list, tuple)
+        ):
+            for arr in layer_cache.keys:
+                total_bytes += _array_memory(arr)
+            for arr in layer_cache.values:
+                total_bytes += _array_memory(arr)
+            continue
         elif hasattr(layer_cache, "state") and not isinstance(layer_cache, dict):
             # Cache with state property returning (keys, values)
             try:
@@ -142,12 +154,20 @@ class MemoryCacheConfig:
         max_memory_percent: Fraction of available RAM to use (0.0-1.0).
         max_entries: Hard limit on number of entries (safety net).
         enable_memory_tracking: Whether to track per-entry memory.
+        kv_quantize: Whether to quantize KV cache layers for reduced memory.
+        kv_bits: Number of bits for KV cache quantization.
+        kv_group_size: Group size for KV cache quantization.
+        kv_min_quantize_tokens: Minimum sequence length for quantization to apply.
     """
 
     max_memory_mb: int | None = None
     max_memory_percent: float = _DEFAULT_MEMORY_PERCENT
     max_entries: int = 1000  # Safety limit
     enable_memory_tracking: bool = True
+    kv_quantize: bool = False
+    kv_bits: int = 8
+    kv_group_size: int = 64
+    kv_min_quantize_tokens: int = 256
 
     def __post_init__(self) -> None:
         if not 0.0 < self.max_memory_percent <= 1.0:
@@ -156,6 +176,10 @@ class MemoryCacheConfig:
             )
         if self.max_entries < 1:
             raise ValueError(f"max_entries must be >= 1, got {self.max_entries}")
+        if self.kv_min_quantize_tokens < 0:
+            raise ValueError(
+                f"kv_min_quantize_tokens must be >= 0, got {self.kv_min_quantize_tokens}"
+            )
 
     def compute_memory_limit(self) -> int:
         """
@@ -234,25 +258,371 @@ class _CacheEntry:
 
 
 def _trim_cache_offset(cache: list[Any], trim_by: int) -> list[Any]:
-    """Create shallow copies of KVCache layers with offset reduced by *trim_by*.
+    """Create copies of cache layers with the last ``trim_by`` positions removed.
 
     This is used when returning a cached KV state to the scheduler so that
     the last N positions are "freed" and the model will recompute them on the
     next forward pass (preventing duplicate KV entries).
+
+    For plain KVCache: reduces offset (surplus data beyond offset is harmless
+    since merge slices to ``keys[:, :, :offset, :]``).
+
+    For RotatingKVCache: actually trims the circular buffer — reducing offset
+    alone breaks ``size()`` / ``_temporal_order`` invariants.
+
+    Supports KVCache, RotatingKVCache, and _QuantizedCacheWrapper.
     """
-    from mlx_lm.models.cache import KVCache
+    import mlx.core as mx
+    from mlx_lm.models.cache import RotatingKVCache
 
     trimmed: list[Any] = []
+    eval_targets: list[Any] = []
     for layer_cache in cache:
-        if hasattr(layer_cache, "offset") and hasattr(layer_cache, "keys"):
-            tc = KVCache.__new__(KVCache)
+        if isinstance(layer_cache, _QuantizedCacheWrapper):
+            # Shallow copy with reduced offset
+            tc = _QuantizedCacheWrapper.__new__(_QuantizedCacheWrapper)
             tc.keys = layer_cache.keys
             tc.values = layer_cache.values
             tc.offset = max(layer_cache.offset - trim_by, 0)
+            tc.bits = layer_cache.bits
+            tc.group_size = layer_cache.group_size
+            tc.orig_type = layer_cache.orig_type
+            tc.orig_attrs = layer_cache.orig_attrs
+            trimmed.append(tc)
+        elif isinstance(layer_cache, RotatingKVCache):
+            if layer_cache.keys is None or trim_by <= 0:
+                trimmed.append(layer_cache)
+                continue
+            # RotatingKVCache: must trim buffer, not just offset.
+            # The buffer stores the last min(offset, max_size) tokens in a
+            # circular arrangement.  Trimming excess positions from the END
+            # means removing the newest entries (chronologically last).
+            old_offset = layer_cache.offset
+            new_offset = max(old_offset - trim_by, 0)
+            old_size = min(old_offset, layer_cache.max_size)
+            entries_to_keep = max(0, old_size - trim_by)
+
+            orig_cls = type(layer_cache)
+            tc = orig_cls.__new__(orig_cls)
+            tc.offset = new_offset
+            tc.max_size = layer_cache.max_size
+            tc.keep = getattr(layer_cache, "keep", 0)
+            tc.step = getattr(layer_cache, "step", layer_cache.max_size)
+
+            if entries_to_keep <= 0:
+                # All buffer content is beyond the trim point — clear
+                tc.keys = None
+                tc.values = None
+                tc._idx = 0
+                tc.offset = 0
+            elif entries_to_keep < old_size:
+                # Reorder to temporal order, keep the oldest entries
+                ordered_k = layer_cache._temporal_order(layer_cache.keys)
+                ordered_v = layer_cache._temporal_order(layer_cache.values)
+                kept_k = ordered_k[:, :, :entries_to_keep, :]
+                kept_v = ordered_v[:, :, :entries_to_keep, :]
+
+                if new_offset >= tc.max_size:
+                    # Invariant: when offset >= max_size, buffer must be
+                    # full (keys.shape[2] == max_size).  Left-pad with
+                    # zeros to restore the full buffer.  Zeros represent
+                    # positions evicted long ago; _idx = max_size so
+                    # _temporal_order returns as-is and _update_in_place
+                    # rotates to overwrite zeros first.
+                    pad_n = tc.max_size - entries_to_keep
+                    pad_k = mx.zeros(
+                        (kept_k.shape[0], kept_k.shape[1], pad_n, kept_k.shape[3]),
+                        dtype=kept_k.dtype,
+                    )
+                    pad_v = mx.zeros(
+                        (kept_v.shape[0], kept_v.shape[1], pad_n, kept_v.shape[3]),
+                        dtype=kept_v.dtype,
+                    )
+                    tc.keys = mx.concatenate([pad_k, kept_k], axis=2)
+                    tc.values = mx.concatenate([pad_v, kept_v], axis=2)
+                    tc._idx = tc.max_size
+                else:
+                    if entries_to_keep < new_offset:
+                        # Buffer has fewer entries than offset requires.
+                        # This happens when old_offset > max_size (rotating)
+                        # and the trim brought new_offset below max_size.
+                        # Pad with zeros on the left to maintain the invariant
+                        # size() == keys.shape[2], preventing merge crashes.
+                        pad_n = new_offset - entries_to_keep
+                        pad_k = mx.zeros(
+                            (
+                                kept_k.shape[0],
+                                kept_k.shape[1],
+                                pad_n,
+                                kept_k.shape[3],
+                            ),
+                            dtype=kept_k.dtype,
+                        )
+                        pad_v = mx.zeros(
+                            (
+                                kept_v.shape[0],
+                                kept_v.shape[1],
+                                pad_n,
+                                kept_v.shape[3],
+                            ),
+                            dtype=kept_v.dtype,
+                        )
+                        tc.keys = mx.concatenate([pad_k, kept_k], axis=2)
+                        tc.values = mx.concatenate([pad_v, kept_v], axis=2)
+                        tc._idx = new_offset
+                    else:
+                        tc.keys = kept_k
+                        tc.values = kept_v
+                        tc._idx = entries_to_keep
+                eval_targets.extend([tc.keys, tc.values])
+            else:
+                # No entries removed (trim_by == 0 already handled above,
+                # this covers entries_to_keep == old_size edge case)
+                tc.keys = layer_cache.keys
+                tc.values = layer_cache.values
+                tc._idx = layer_cache._idx
+            trimmed.append(tc)
+        elif (
+            hasattr(layer_cache, "offset")
+            and hasattr(layer_cache, "keys")
+            and not isinstance(layer_cache.keys, (list, tuple))
+        ):
+            orig_cls = type(layer_cache)
+            tc = orig_cls.__new__(orig_cls)
+            new_offset = max(layer_cache.offset - trim_by, 0)
+            keys = layer_cache.keys
+            values = layer_cache.values
+            # Slice the arrays down to new_offset rather than just shrinking the
+            # offset pointer.  Sharing the original (over-sized) array across
+            # requests lets attention paths that read the full underlying
+            # buffer (e.g. Gemma 4's KV-shared layers, which read cache.state
+            # directly instead of going through update_and_fetch) see stale
+            # tokens from the previous owner — issue #384.
+            if (
+                keys is not None
+                and hasattr(keys, "shape")
+                and len(keys.shape) >= 3
+                and new_offset < keys.shape[-2]
+            ):
+                tc.keys = keys[..., :new_offset, :]
+                tc.values = values[..., :new_offset, :]
+            else:
+                tc.keys = keys
+                tc.values = values
+            tc.offset = new_offset
+            # Preserve type-specific attrs (max_size, keep, step, _idx)
+            for attr in ("max_size", "keep", "step", "_idx"):
+                if hasattr(layer_cache, attr):
+                    setattr(tc, attr, getattr(layer_cache, attr))
             trimmed.append(tc)
         else:
             trimmed.append(layer_cache)
+
+    if eval_targets:
+        mx.eval(*eval_targets)
+
     return trimmed
+
+
+def _needs_kv_trim(layer: Any) -> bool:
+    """Check if a cache layer has oversized KV arrays (duck-typed, no MLX import)."""
+    keys = getattr(layer, "keys", None)
+    offset = getattr(layer, "offset", None)
+    if keys is None or offset is None:
+        return False
+    if isinstance(keys, (list, tuple)):
+        return False  # QuantizedKVCache — skip
+    shape = getattr(keys, "shape", None)
+    if shape is None or len(shape) < 3:
+        return False
+    return 0 < offset < shape[2]
+
+
+def _trim_to_offset(cache: list[Any]) -> list[Any]:
+    """Trim KV arrays to their actual used size (offset) before storage.
+
+    KV arrays are often pre-allocated larger than needed (e.g. 4096 slots
+    when only 100 are used).  This slices them down to ``offset`` and
+    evaluates the result so the original large buffer can be freed.
+
+    Args:
+        cache: List of cache layer objects (KVCache or other types).
+
+    Returns:
+        New list with KVCache layers trimmed to their offset.
+        Non-KVCache layers are passed through unchanged.
+    """
+    if not any(_needs_kv_trim(layer) for layer in cache):
+        return cache
+
+    import mlx.core as mx
+    from mlx_lm.models.cache import KVCache
+
+    trimmed = []
+    eval_targets = []
+    for layer in cache:
+        if isinstance(layer, KVCache) and layer.keys is not None:
+            offset = layer.offset
+            if offset <= 0 or offset >= layer.keys.shape[2]:
+                trimmed.append(layer)
+                continue
+            tc = KVCache()
+            tc.keys = layer.keys[:, :, :offset, :]
+            tc.values = layer.values[:, :, :offset, :]
+            tc.offset = offset
+            eval_targets.extend([tc.keys, tc.values])
+            trimmed.append(tc)
+        else:
+            trimmed.append(layer)
+
+    if eval_targets:
+        mx.eval(*eval_targets)
+
+    return trimmed
+
+
+class _QuantizedCacheWrapper:
+    """Lightweight wrapper storing quantized KV arrays + original cache metadata.
+
+    Unlike ``QuantizedKVCache``, this preserves enough info to reconstruct
+    the *original* cache type (KVCache, RotatingKVCache, etc.) on dequantize.
+    """
+
+    __slots__ = (
+        "keys",
+        "values",
+        "offset",
+        "bits",
+        "group_size",
+        "orig_type",
+        "orig_attrs",
+    )
+
+    def __init__(self, layer: Any, bits: int, group_size: int):
+        import mlx.core as mx
+
+        self.keys = mx.quantize(layer.keys, group_size=group_size, bits=bits)
+        self.values = mx.quantize(layer.values, group_size=group_size, bits=bits)
+        self.offset = layer.offset
+        self.bits = bits
+        self.group_size = group_size
+        self.orig_type = type(layer)
+        # Preserve RotatingKVCache-specific attrs
+        self.orig_attrs = {}
+        for attr in ("max_size", "keep", "step", "_idx"):
+            if hasattr(layer, attr):
+                self.orig_attrs[attr] = getattr(layer, attr)
+
+
+def _quantize_cache(cache: list[Any], bits: int = 8, group_size: int = 64) -> list[Any]:
+    """Quantize KV cache layers to reduce memory.
+
+    Only plain KVCache layers are quantized. RotatingKVCache (sliding window)
+    is left as-is because its internal _idx/rotation state is tightly coupled
+    with update_and_fetch logic and cannot survive quantize/dequantize roundtrip.
+    RotatingKVCache is typically small (max_size=1024) so skipping it is fine.
+    """
+    from mlx_lm.models.cache import KVCache
+
+    quantized = []
+    for layer in cache:
+        if type(layer) is KVCache and getattr(layer, "keys", None) is not None:
+            quantized.append(_QuantizedCacheWrapper(layer, bits, group_size))
+        else:
+            quantized.append(layer)
+    return quantized
+
+
+def _dequantize_cache(cache: list[Any]) -> list[Any]:
+    """Dequantize _QuantizedCacheWrapper layers and copy non-quantized layers.
+
+    All layers are copied (never returned by reference) so that the model's
+    ``update_and_fetch`` mutations don't corrupt the stored cache entry.
+    """
+    import mlx.core as mx
+
+    result = []
+    for layer in cache:
+        if isinstance(layer, _QuantizedCacheWrapper):
+            # Reconstruct original cache type from quantized data
+            orig_cls = layer.orig_type
+            kv = orig_cls.__new__(orig_cls)
+            kv.keys = mx.dequantize(
+                *layer.keys, group_size=layer.group_size, bits=layer.bits
+            )
+            kv.values = mx.dequantize(
+                *layer.values, group_size=layer.group_size, bits=layer.bits
+            )
+            kv.offset = layer.offset
+            # Slice the dequantized arrays down to offset so that readers
+            # which bypass offset (e.g. Gemma 4 KV-shared layers reading
+            # cache.state directly) cannot see stale tokens from a previous
+            # request.  Mirrors the plain-KVCache slice in
+            # _trim_cache_offset — see issue #384.
+            if (
+                kv.keys is not None
+                and hasattr(kv.keys, "shape")
+                and len(kv.keys.shape) >= 3
+                and kv.offset < kv.keys.shape[-2]
+            ):
+                kv.keys = kv.keys[..., : kv.offset, :]
+                kv.values = kv.values[..., : kv.offset, :]
+            # Restore type-specific attrs (max_size, keep, step, _idx)
+            for attr, val in layer.orig_attrs.items():
+                setattr(kv, attr, val)
+            result.append(kv)
+        elif hasattr(layer, "keys") and hasattr(layer, "offset"):
+            # Deep-copy non-quantized cache layers (e.g. RotatingKVCache)
+            # so model's in-place mutations don't corrupt stored entries
+            orig_cls = type(layer)
+            kv = orig_cls.__new__(orig_cls)
+            kv.keys = mx.array(layer.keys) if layer.keys is not None else None
+            kv.values = mx.array(layer.values) if layer.values is not None else None
+            kv.offset = layer.offset
+            for attr in ("max_size", "keep", "step", "_idx"):
+                if hasattr(layer, attr):
+                    setattr(kv, attr, getattr(layer, attr))
+            result.append(kv)
+        else:
+            result.append(layer)
+    return result
+
+
+def _compute_model_fingerprint(model: Any) -> str:
+    """Compute a fingerprint from model architecture for cache compatibility.
+
+    Used to reject disk-persisted caches created by a different model or
+    a different quantisation of the same model.  The fingerprint is a
+    short hex digest of (num_layers, hidden_size, vocab_size, num_kv_heads,
+    head_dim) — lightweight and deterministic.
+    """
+    import hashlib
+
+    parts: list[str] = []
+    # Walk model.config / model.args / direct attributes
+    for cfg_attr in ("config", "args", "model_config"):
+        cfg = getattr(model, cfg_attr, None)
+        if cfg is not None:
+            break
+    if cfg is None:
+        cfg = model  # fallback: attributes on the model itself
+
+    for key in (
+        "num_hidden_layers",
+        "hidden_size",
+        "vocab_size",
+        "num_key_value_heads",
+        "head_dim",
+        "intermediate_size",
+        "model_type",
+    ):
+        val = getattr(cfg, key, None)
+        if val is not None:
+            parts.append(f"{key}={val}")
+
+    fingerprint = hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+    logger.debug(f"[model_fingerprint] {fingerprint} ({', '.join(parts)})")
+    return fingerprint
 
 
 class MemoryAwarePrefixCache:
@@ -287,6 +657,7 @@ class MemoryAwarePrefixCache:
         """
         self._model_id = id(model)
         self._config = config or MemoryCacheConfig()
+        self._model_fingerprint = _compute_model_fingerprint(model)
 
         # OrderedDict maintains insertion order for LRU
         # Key: tuple(tokens), Value: _CacheEntry
@@ -306,6 +677,9 @@ class MemoryAwarePrefixCache:
 
         # Track the match type from the last fetch() call
         self._last_match_type: str | None = None
+
+        # Optional SSD cold tier (set via set_ssd_tier())
+        self._ssd_tier = None
 
         logger.info(
             f"MemoryAwarePrefixCache initialized: "
@@ -346,7 +720,12 @@ class MemoryAwarePrefixCache:
             self._stats.hits += 1
             self._stats.tokens_saved += len(tokens)
             self._last_match_type = "exact"
-            return entry.cache, []
+            cache_out = (
+                _dequantize_cache(entry.cache)
+                if self._config.kv_quantize
+                else entry.cache
+            )
+            return cache_out, []
 
         # --- O(log N) prefix & supersequence match via sorted index ---
         best_match: _CacheEntry | None = None
@@ -416,13 +795,23 @@ class MemoryAwarePrefixCache:
                 self._stats.hits += 1
                 self._stats.tokens_saved += n_requested
                 self._last_match_type = "supersequence"
+                trimmed_cache = (
+                    _dequantize_cache(trimmed_cache)
+                    if self._config.kv_quantize
+                    else trimmed_cache
+                )
                 return trimmed_cache, []
             else:
                 self._entries.move_to_end(best_super.tokens)
                 self._stats.hits += 1
                 self._stats.tokens_saved += n_requested
                 self._last_match_type = "supersequence"
-                return best_super.cache, []
+                cache_out = (
+                    _dequantize_cache(best_super.cache)
+                    if self._config.kv_quantize
+                    else best_super.cache
+                )
+                return cache_out, []
 
         # --- Prefix match ---
         if best_match is not None:
@@ -431,7 +820,12 @@ class MemoryAwarePrefixCache:
             self._stats.tokens_saved += best_length
             remaining = tokens[best_length:]
             self._last_match_type = "prefix"
-            return best_match.cache, remaining
+            cache_out = (
+                _dequantize_cache(best_match.cache)
+                if self._config.kv_quantize
+                else best_match.cache
+            )
+            return cache_out, remaining
 
         # --- LCP (Longest Common Prefix) for divergent sequences ---
         # This handles the agentic pattern: same system+context prefix
@@ -482,7 +876,15 @@ class MemoryAwarePrefixCache:
                 f"layer_types={[type(lc).__name__ for lc in best_lcp_entry.cache[:3]]}"
             )
 
-            if not has_non_trimmable:
+            if has_non_trimmable:
+                # Hybrid model (SSM+Attention): SSM state can't be rewound.
+                # Block LCP for hybrid models — use think-suffix stripping
+                # in the engine layer to get clean PREFIX matches instead.
+                logger.debug(
+                    "[cache_fetch] LCP skipped: non-trimmable cache layers "
+                    "(hybrid model, SSM state can't be rewound)"
+                )
+            else:
                 trimmed_cache = _trim_cache_offset(best_lcp_entry.cache, excess)
                 self._entries.move_to_end(best_lcp_entry.tokens)
                 self._stats.hits += 1
@@ -493,6 +895,11 @@ class MemoryAwarePrefixCache:
                     f"trimmed={excess} remaining={len(remaining)}"
                 )
                 self._last_match_type = "lcp"
+                trimmed_cache = (
+                    _dequantize_cache(trimmed_cache)
+                    if self._config.kv_quantize
+                    else trimmed_cache
+                )
                 return trimmed_cache, remaining
 
         self._stats.misses += 1
@@ -527,10 +934,22 @@ class MemoryAwarePrefixCache:
 
         tokens_key = tuple(tokens)
 
-        # If already cached, just update LRU order
+        # If already cached, just update LRU order (skip expensive trim/quantize)
         if tokens_key in self._entries:
             self._entries.move_to_end(tokens_key)
             return True
+
+        # Trim oversized KV arrays to actual used size
+        cache = _trim_to_offset(cache)
+
+        # Quantize if enabled and sequence is long enough
+        if (
+            self._config.kv_quantize
+            and len(tokens) >= self._config.kv_min_quantize_tokens
+        ):
+            cache = _quantize_cache(
+                cache, self._config.kv_bits, self._config.kv_group_size
+            )
 
         # Create entry and estimate memory
         entry = _CacheEntry.create(tokens, cache)
@@ -602,7 +1021,11 @@ class MemoryAwarePrefixCache:
             self._sorted_keys.pop(idx)
 
     def _evict_lru(self) -> None:
-        """Evict the least recently used entry."""
+        """Evict the least recently used entry.
+
+        If an SSD tier is attached, the entry is spilled to disk instead
+        of being discarded.
+        """
         if not self._entries:
             return
 
@@ -614,9 +1037,14 @@ class MemoryAwarePrefixCache:
         self._stats.entry_count = len(self._entries)
         self._stats.current_memory_bytes = self._current_memory
 
+        # Spill to SSD tier if available
+        if self._ssd_tier is not None:
+            self._ssd_tier.enqueue_spill(tokens_key, entry.cache, entry.memory_bytes)
+
         logger.debug(
             f"[lru_evict] removed {len(tokens_key)} tokens, "
             f"freed {entry.memory_bytes / _BYTES_PER_MB:.2f}MB"
+            f"{'  (spilled to SSD)' if self._ssd_tier is not None else ''}"
         )
 
     def remove(self, tokens: list[int]) -> bool:
@@ -677,6 +1105,53 @@ class MemoryAwarePrefixCache:
         """Check if tokens are cached."""
         return tuple(tokens) in self._entries
 
+    def set_ssd_tier(self, ssd_tier) -> None:
+        """Attach an SSD cache tier for eviction spilling.
+
+        When set, evicted entries are spilled to SSD instead of discarded.
+
+        Args:
+            ssd_tier: An SSDCacheTier instance (or None to disable).
+        """
+        self._ssd_tier = ssd_tier
+        if ssd_tier is not None:
+            logger.info("[memory_cache] SSD tier attached for eviction spilling")
+
+    def check_ssd(self, tokens: list[int]) -> dict | None:
+        """Check if tokens have an SSD cache hit (without reading data).
+
+        Returns metadata dict with 'match_type' ('exact' or 'prefix') if
+        found in SSD tier, None if not found. For prefix matches, the dict
+        also includes 'matched_tokens' (the count of tokens the SSD entry
+        covers).
+
+        This is a fast synchronous call (SQLite lookup only).
+        The actual data read happens via the scheduler handoff.
+        """
+        if self._ssd_tier is None:
+            return None
+
+        tokens_key = tuple(tokens)
+
+        # If already in RAM, no SSD needed
+        if tokens_key in self._entries:
+            return None
+
+        # Check SSD tier — exact match first, then prefix
+        candidate = self._ssd_tier.lookup_ssd(tokens_key)
+        if candidate is not None:
+            candidate["match_type"] = "exact"
+            candidate["matched_tokens"] = len(tokens)
+            return candidate
+
+        prefix = self._ssd_tier.lookup_ssd_prefix(tokens_key)
+        if prefix is not None:
+            prefix["match_type"] = "prefix"
+            prefix["matched_tokens"] = prefix["num_tokens"]
+            return prefix
+
+        return None
+
     # -----------------------------------------------------------------
     # Disk persistence — survives server restarts
     # -----------------------------------------------------------------
@@ -712,7 +1187,8 @@ class MemoryAwarePrefixCache:
             return False
 
         index = {
-            "version": 2,
+            "version": _CACHE_PERSIST_VERSION,
+            "model_fingerprint": self._model_fingerprint,
             "num_entries": len(self._entries),
             "total_memory_bytes": self._current_memory,
             "entries": [],
@@ -790,8 +1266,20 @@ class MemoryAwarePrefixCache:
             index = json.load(f)
 
         version = index.get("version", 1)
-        if version < 2:
-            logger.warning(f"[cache_persist] unsupported version {version}, skipping")
+        if version != _CACHE_PERSIST_VERSION:
+            logger.warning(
+                f"[cache_persist] version mismatch: disk={version} "
+                f"current={_CACHE_PERSIST_VERSION}, discarding stale cache"
+            )
+            return 0
+
+        disk_fp = index.get("model_fingerprint", "")
+        if disk_fp and disk_fp != self._model_fingerprint:
+            logger.warning(
+                f"[cache_persist] model fingerprint mismatch: "
+                f"disk={disk_fp} current={self._model_fingerprint}, "
+                f"discarding incompatible cache"
+            )
             return 0
 
         loaded = 0

@@ -19,10 +19,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import mlx.core as mx
 from mlx_lm.generate import BatchGenerator
-from mlx_lm.sample_utils import make_sampler
+from mlx_lm.sample_utils import make_logits_processors, make_sampler
+from mlx_lm.tokenizer_utils import NaiveStreamingDetokenizer
 
 from .memory_cache import MemoryAwarePrefixCache, MemoryCacheConfig
 from .paged_cache import PagedCacheManager
+from .ssd_cache import SSDCacheConfig, SSDCacheTier
 from .prefix_cache import BlockAwarePrefixCache, PrefixCacheManager
 from .request import Request, RequestOutput, RequestStatus, SamplingParams
 from .utils.mamba_cache import ensure_mamba_support
@@ -61,6 +63,8 @@ class SchedulerConfig:
     prefill_batch_size: int = 8
     completion_batch_size: int = 32
     prefill_step_size: int = 2048
+    # Optional override for MLLM prefill guard (None = use MLLM default).
+    mllm_prefill_step_size: Optional[int] = None
 
     # Prefix cache settings
     enable_prefix_cache: bool = True
@@ -70,6 +74,12 @@ class SchedulerConfig:
     use_memory_aware_cache: bool = True  # Use memory-based eviction
     cache_memory_mb: Optional[int] = None  # None = auto-detect (20% of available RAM)
     cache_memory_percent: float = 0.20  # Fraction of available RAM if auto-detecting
+
+    # KV cache quantization (reduces prefix cache memory)
+    kv_cache_quantization: bool = False
+    kv_cache_quantization_bits: int = 8
+    kv_cache_quantization_group_size: int = 64
+    kv_cache_min_quantize_tokens: int = 256
 
     # Paged cache settings (experimental - for memory efficiency)
     use_paged_cache: bool = (
@@ -88,6 +98,20 @@ class SchedulerConfig:
     # saved cache is reused for the next request with the same prefix.
     # 0 = disabled. Only effective when chunked_prefill_tokens > 0.
     mid_prefill_save_interval: int = 8192
+
+    # SSD cache tiering
+    ssd_cache_dir: Optional[str] = None  # None = disabled
+    ssd_cache_max_gb: float = 10.0
+
+    # MTP (Multi-Token Prediction) settings
+    # Uses the model's built-in MTP head to predict multiple tokens per step
+    enable_mtp: bool = False
+    mtp_num_draft_tokens: int = 1  # Number of draft tokens from MTP head
+    mtp_optimistic: bool = False  # Skip acceptance check for max speed
+
+    def __post_init__(self) -> None:
+        if self.mllm_prefill_step_size is not None and self.mllm_prefill_step_size <= 0:
+            raise ValueError("mllm_prefill_step_size must be > 0 when provided")
 
 
 @dataclass
@@ -108,6 +132,33 @@ class SchedulerOutput:
     outputs: List[RequestOutput] = field(default_factory=list)
     # Whether any work was done
     has_work: bool = False
+
+
+def _install_prompt_cache_save(batch_gen: "BatchGenerator", prompt_cache_save) -> None:
+    """Monkey-patch ``_process_prompts`` to capture prompt-only cache state.
+
+    Can be installed independently of chunked prefill.  If chunked prefill is
+    also installed, *it* takes over ``_process_prompts`` and invokes the
+    callback itself, so call this **before** ``_install_chunked_prefill``.
+    """
+    _orig_process_prompts = batch_gen._process_prompts
+
+    try:
+        from mlx_lm.generate import Batch as _batch_cls
+    except ImportError:
+        _batch_cls = None  # extract_cache fallback handled in patched fn
+
+    def _patched_process_prompts(prompts, _self=batch_gen):
+        batch = _orig_process_prompts(prompts)
+        for e, uid in enumerate(batch.uids):
+            if batch.num_tokens[e] == 0:
+                try:
+                    prompt_cache_save(uid, batch.extract_cache(e))
+                except Exception:
+                    pass
+        return batch
+
+    batch_gen._process_prompts = _patched_process_prompts
 
 
 def _install_chunked_prefill(
@@ -135,12 +186,65 @@ def _install_chunked_prefill(
     import time as _time
 
     from mlx_lm.generate import (
-        Batch,
         _left_pad_prompts,
         _make_cache,
         _merge_caches,
         _right_pad_prompts,
     )
+
+    try:
+        from mlx_lm.generate import _lazy_extract_cache
+    except ImportError:
+
+        def _lazy_extract_cache(cache, idx):
+            return (c.extract(idx) for c in cache)
+
+    try:
+        from mlx_lm.generate import Batch as _batch_cls
+    except ImportError:
+
+        @dataclass
+        class _batch_cls:
+            uids: List[int]
+            y: Any
+            logprobs: List[Any]
+            max_tokens: List[int]
+            num_tokens: List[int]
+            cache: List[Any]
+            samplers: List[Any]
+            logits_processors: List[Any]
+            tokens: List[Any]
+
+            def __len__(self):
+                return len(self.uids)
+
+            def filter(self, keep_idx: List[int]):
+                self.uids = [self.uids[k] for k in keep_idx]
+                self.logprobs = [self.logprobs[k] for k in keep_idx]
+                self.max_tokens = [self.max_tokens[k] for k in keep_idx]
+                self.num_tokens = [self.num_tokens[k] for k in keep_idx]
+                self.samplers = [self.samplers[k] for k in keep_idx]
+                self.logits_processors = [self.logits_processors[k] for k in keep_idx]
+                self.tokens = [self.tokens[k] for k in keep_idx]
+                keep_idx_mx = mx.array(keep_idx, mx.int32)
+                self.y = self.y[keep_idx_mx]
+                for c in self.cache:
+                    c.filter(keep_idx_mx)
+
+            def extend(self, other):
+                self.uids.extend(other.uids)
+                self.y = mx.concatenate([self.y, other.y])
+                self.logprobs.extend(other.logprobs)
+                self.num_tokens.extend(other.num_tokens)
+                self.max_tokens.extend(other.max_tokens)
+                self.samplers.extend(other.samplers)
+                self.logits_processors.extend(other.logits_processors)
+                self.tokens.extend(other.tokens)
+                for c, o in zip(self.cache, other.cache):
+                    c.extend(o)
+
+            def extract_cache(self, idx):
+                return [c.extract(idx) for c in self.cache]
 
     # Keep references to originals
     _orig_next = batch_gen._next
@@ -188,6 +292,10 @@ def _install_chunked_prefill(
             batch.tokens,
         )
         mx.async_eval(batch.y, batch.logprobs)
+        # Evaluate accumulated tokens to prevent Metal buffer buildup
+        # from lazy mx.concatenate() chains holding AGXAllocation handles
+        if batch.tokens:
+            mx.async_eval(*batch.tokens)
 
         y = y.tolist()
         self._stats.generation_time += _time.perf_counter() - tic_gen
@@ -248,18 +356,23 @@ def _install_chunked_prefill(
                     )
                     self._partial = None
                     mx.clear_cache()
-                    return _generation_step()
+                    return self._generation_step()
 
             tic = _time.perf_counter()
             partial = self._partial
             inputs = partial["inputs"]
             prompt_cache = partial["cache"]
             remaining = inputs.shape[1]
+            prompt_checkpoint = max(1, int(partial.get("prompt_checkpoint", 1)))
 
-            n_to_process = min(budget, remaining - 1) if remaining > 1 else 0
+            n_to_process = (
+                min(budget, remaining - prompt_checkpoint)
+                if remaining > prompt_checkpoint
+                else 0
+            )
 
             if n_to_process > 0:
-                self.model(inputs[:, :n_to_process], cache=prompt_cache)
+                self.model(mx.contiguous(inputs[:, :n_to_process]), cache=prompt_cache)
                 mx.eval([c.state for c in prompt_cache])
                 inputs = inputs[:, n_to_process:]
                 partial["inputs"] = inputs
@@ -281,8 +394,8 @@ def _install_chunked_prefill(
                 if partial.get("is_cached"):
                     mx.clear_cache()
 
-            # Check if prefill is done (only 1 token left or 0)
-            if inputs.shape[1] <= 1:
+            # Check if prefill is done once only the checkpoint tail remains.
+            if inputs.shape[1] <= prompt_checkpoint:
                 # Finalize
                 if partial.get("is_cached"):
                     mx.eval([c.state for c in prompt_cache])
@@ -290,7 +403,30 @@ def _install_chunked_prefill(
 
                 for c in prompt_cache:
                     c.finalize()
+
+                if self.prompt_checkpoint_callback is not None:
+                    self.prompt_checkpoint_callback(
+                        [
+                            (
+                                uid,
+                                prompt_checkpoint,
+                                _lazy_extract_cache(prompt_cache, i),
+                            )
+                            for i, uid in enumerate(partial["uids"])
+                        ]
+                    )
                 mx.clear_cache()
+
+                # Mirror upstream BatchGenerator semantics: after finalize() and
+                # the checkpoint callback, replay the remaining checkpoint tail
+                # except for the final token, which _step() consumes.
+                if prompt_checkpoint > 1:
+                    self.model(
+                        mx.contiguous(inputs[:, : prompt_checkpoint - 1]),
+                        cache=prompt_cache,
+                    )
+                    mx.eval([c.state for c in prompt_cache])
+                    mx.clear_cache()
 
                 y, logprobs = self._step(
                     inputs,
@@ -301,10 +437,10 @@ def _install_chunked_prefill(
                 )
                 mx.async_eval(y, logprobs)
 
-                new_batch = Batch(
+                new_batch = _batch_cls(
                     list(partial["uids"]),
                     y,
-                    logprobs,
+                    list(logprobs),
                     list(partial["max_tokens"]),
                     [0] * len(partial["uids"]),
                     prompt_cache,
@@ -336,7 +472,7 @@ def _install_chunked_prefill(
                 self._stats.prompt_time += _time.perf_counter() - tic
 
             # Generation step for active requests between chunks
-            return _generation_step()
+            return self._generation_step()
 
         # ----- No partial — check if next prompt batch needs chunking -----
         num_active = len(self.active_batch) if self.active_batch else 0
@@ -362,11 +498,16 @@ def _install_chunked_prefill(
                     # Large prompt batch or prefix boundary — start partial prefill
                     tic = _time.perf_counter()
 
-                    # Eval outstanding generation tokens before switching
+                    # Eval outstanding generation tokens before switching.
+                    # Also drain pending async_eval when active_batch is None
+                    # (previous request finished) — stale async_eval work on
+                    # generation_stream can block subsequent model forwards.
                     if self.active_batch is not None:
                         mx.eval(self.active_batch.y, self.active_batch.logprobs)
                         self._stats.generation_time += _time.perf_counter() - tic
                         tic = _time.perf_counter()
+                    else:
+                        mx.clear_cache()
 
                     (
                         uids,
@@ -375,25 +516,38 @@ def _install_chunked_prefill(
                         caches,
                         samplers,
                         logits_processors,
+                        prompt_checkpoints,
                     ) = zip(*batch_prompts)
                     lengths = [len(p) for p in inputs_raw]
                     max_length = max(lengths)
                     padding = [max_length - ln for ln in lengths]
                     tokens = [mx.array(inp) for inp in inputs_raw]
+                    # Match mlx-lm's prompt_checkpoint contract: positive values
+                    # name the checkpoint token position in the prompt, while
+                    # non-positive values already encode an offset from the end.
+                    checkpoint_offsets = [
+                        (ln - pc if pc > 0 else -pc)
+                        for ln, pc in zip(lengths, prompt_checkpoints)
+                    ]
+                    prompt_checkpoint = max(1, max(checkpoint_offsets))
                     is_cached = not all(c[0].empty() for c in caches)
 
                     self._stats.prompt_tokens += sum(lengths)
 
                     if not is_cached:
                         padded = _left_pad_prompts(inputs_raw, max_length=max_length)
-                        prompt_cache = _make_cache(self.model, padding)
+                        prompt_cache = _make_cache(
+                            self.model, padding, self.max_kv_size
+                        )
                     else:
-                        last_inputs = mx.array([p[-1:] for p in inputs_raw])
+                        last_inputs = mx.array(
+                            [p[-prompt_checkpoint:] for p in inputs_raw]
+                        )
                         padded = _right_pad_prompts(inputs_raw, max_length=max_length)
                         prompt_cache = _merge_caches(caches)
                         for c in prompt_cache:
                             c.prepare(
-                                lengths=[ln - 1 for ln in lengths],
+                                lengths=[ln - prompt_checkpoint for ln in lengths],
                                 right_padding=padding,
                             )
 
@@ -416,11 +570,16 @@ def _install_chunked_prefill(
                         _pb = getattr(_req0, "prefix_boundary", 0) if _req0 else 0
                         _cached = getattr(_req0, "cached_tokens", 0) if _req0 else 0
                         _adjusted_pb = _pb - _cached
-                        if 0 < _adjusted_pb < padded.shape[1]:
+                        if 0 < _adjusted_pb < padded.shape[1] - prompt_checkpoint + 1:
                             _first_chunk = _adjusted_pb
-                    n_to_process = min(_first_chunk, padded.shape[1] - 1)
+                    n_to_process = min(
+                        _first_chunk, padded.shape[1] - prompt_checkpoint
+                    )
                     if n_to_process > 0:
-                        self.model(padded[:, :n_to_process], cache=prompt_cache)
+                        self.model(
+                            mx.contiguous(padded[:, :n_to_process]),
+                            cache=prompt_cache,
+                        )
                         mx.eval([c.state for c in prompt_cache])
                         padded = padded[:, n_to_process:]
                         if is_cached:
@@ -434,6 +593,7 @@ def _install_chunked_prefill(
                         "max_tokens": list(max_tokens_list),
                         "samplers": list(samplers),
                         "logits_processors": list(logits_processors),
+                        "prompt_checkpoint": prompt_checkpoint,
                         "processed": n_to_process,
                         "total": max_length,
                         "is_cached": is_cached,
@@ -455,10 +615,41 @@ def _install_chunked_prefill(
                     self._stats.prompt_time += _time.perf_counter() - tic
 
                     # Generation step for active requests
-                    return _generation_step()
+                    return self._generation_step()
 
-        # Small prompts, pure generation, or no work — delegate to original
-        return _orig_next()
+                else:
+                    # Small prompt batch — process directly without _orig_next.
+                    # _orig_next's while loop processes multiple batches per call
+                    # which causes batch-dimension mismatches in DeltaRNN conv_state
+                    # when mixing prefix-cached and fresh prompts.
+                    # Processing one batch per _next call avoids this.
+                    tic = _time.perf_counter()
+
+                    # Eval outstanding generation tokens before prefill.
+                    # Also drain when active_batch is None to clear stale
+                    # async_eval work from the previous request.
+                    if self.active_batch is not None:
+                        mx.eval(self.active_batch.y, self.active_batch.logprobs)
+                        self._stats.generation_time += _time.perf_counter() - tic
+                        tic = _time.perf_counter()
+                    else:
+                        mx.clear_cache()
+
+                    new_batch = self._process_prompts(batch_prompts)
+                    self.unprocessed_prompts = self.unprocessed_prompts[
+                        self.prefill_batch_size :
+                    ]
+
+                    if self.active_batch is None:
+                        self.active_batch = new_batch
+                    else:
+                        self.active_batch.extend(new_batch)
+
+                    self._stats.prompt_time += _time.perf_counter() - tic
+                    return self._generation_step()
+
+        # Pure generation or no work — run generation step directly
+        return self._generation_step()
 
     def _patched_remove(uids_to_remove, _self=batch_gen):
         """Clear partial state if aborted request is being prefilled."""
@@ -474,9 +665,436 @@ def _install_chunked_prefill(
         _orig_remove(uids_to_remove)
 
     batch_gen._next = _chunked_next
+    batch_gen._generation_step = _generation_step
     batch_gen.remove = _patched_remove
 
     logger.info(f"[chunked_prefill] installed with budget={budget} tokens per step")
+
+
+def _install_mtp(
+    batch_gen: "BatchGenerator",
+    model: Any,
+    num_draft_tokens: int = 1,
+    optimistic: bool = False,
+) -> None:
+    """
+    Monkey-patch a BatchGenerator to use MTP (Multi-Token Prediction)
+    with always-advance strategy for hybrid MambaCache + KVCache.
+
+    Flow per generation step:
+    1. Use skip_state logits/hidden OR run model forward -> sample primary
+    2. MTP head drafts one token after primary
+    3. Verify [primary, draft] in one model call (always advances cache)
+    4. Accept: skip_state from pos 1, defer draft for next step emission
+       Reject: trim KVCache by 1, skip_state from pos 0 (no cold start)
+    5. Draft is emitted in the NEXT generation step after primary
+    """
+    _orig_step = batch_gen._step
+
+    # Greedy sampler for MTP draft tokens
+    _draft_sampler = make_sampler(temp=0.0)
+
+    # Skip state: when MTP accepts, the cache already consumed [primary, draft].
+    # Next _step call receives primary as input but must NOT re-feed it.
+    # Instead, use stored logits from the verify pass.
+    # Format: {'logits': (B, V), 'hidden': (B, 1, H)}
+    _skip_state = [None]
+
+    # Deferred drafts: draft tokens to emit in the NEXT generation step,
+    # keyed by UID for stability across batch changes.
+    # Format: {uid: {'token': int, 'logprobs': mx.array}}
+    _deferred_drafts = {}
+
+    # MTP stats
+    _mtp_stats = {"accepted": 0, "rejected": 0, "errors": 0}
+
+    def _mtp_step(
+        input_tokens,
+        prompt_cache,
+        samplers,
+        logits_processors,
+        tokens,
+    ):
+        """
+        Extended _step with MTP always-advance strategy.
+
+        Every step (after skip):
+        1. Use skip_state logits/hidden OR run model forward
+        2. Sample primary token P
+        3. MTP head drafts token D
+        4. Verify [P, D] in one model call (always advances cache)
+        5. Accept: skip_state from position 1 (after D), defer D
+           Reject: trim KVCache by 1, skip_state from position 0 (after P)
+
+        No snapshot/restore — eliminates cold starts after rejection.
+        MambaCache layers accept minor pollution on reject (exponential decay).
+
+        During prefill (multi-token input), MTP is skipped entirely.
+        """
+        batch_size = input_tokens.shape[0]
+
+        # --- Prefill guard: skip MTP for multi-token input,
+        # during _process_prompts (active_batch not yet set), or when
+        # the cache doesn't belong to the active batch (e.g. during
+        # _process_prompts in the 2nd+ iteration of _orig_next's loop
+        # or during _chunked_next partial prefill finalization).
+        if (
+            input_tokens.shape[1] > 1
+            or batch_gen.active_batch is None
+            or prompt_cache is not batch_gen.active_batch.cache
+        ):
+            _skip_state[0] = None
+            return _orig_step(
+                input_tokens,
+                prompt_cache,
+                samplers,
+                logits_processors,
+                tokens,
+            )
+
+        # --- Check skip state from previous MTP step ---
+        skip = _skip_state[0]
+        if skip is not None:
+            if skip["logits"].shape[0] != batch_size:
+                # Batch size changed since skip was stored — invalidate
+                skip = None
+                _skip_state[0] = None
+
+        if skip is not None:
+            # Skip mode: model already processed input_tokens during
+            # previous verify. Use stored logits + hidden instead.
+            logits = skip["logits"]
+            hidden_states = skip["hidden"]
+            _skip_state[0] = None
+        else:
+            # Normal model forward
+            model_output = model(input_tokens, cache=prompt_cache, return_hidden=True)
+            if isinstance(model_output, tuple):
+                logits, hidden_states = model_output
+            else:
+                # Model doesn't support return_hidden — fall back
+                return _orig_step(
+                    input_tokens,
+                    prompt_cache,
+                    samplers,
+                    logits_processors,
+                    tokens,
+                )
+            logits = logits[:, -1, :]
+
+        # --- Apply logits processors + sample primary ---
+        if any(logits_processors):
+            logger.debug(
+                f"[logits_proc] applying {sum(len(lp) for lp in logits_processors)} "
+                f"processors to batch_size={batch_size}"
+            )
+            processed_logits = []
+            for e in range(batch_size):
+                sample_logits = logits[e : e + 1]
+                for processor in logits_processors[e]:
+                    sample_logits = processor(tokens[e], sample_logits)
+                processed_logits.append(sample_logits)
+            logits = mx.concatenate(processed_logits, axis=0)
+
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        if any(samplers):
+            all_samples = []
+            for e in range(batch_size):
+                sample_sampler = samplers[e] or batch_gen.sampler
+                sampled = sample_sampler(logprobs[e : e + 1])
+                all_samples.append(sampled)
+            primary_tokens = mx.concatenate(all_samples, axis=0)
+        else:
+            primary_tokens = batch_gen.sampler(logprobs)
+
+        # Get current UIDs (guaranteed non-empty: prefill guard above
+        # prevents MTP from running when active_batch is None).
+        current_uids = list(batch_gen.active_batch.uids)
+
+        # --- MTP draft + always-advance verify ---
+        try:
+            # Draft: predict token n+2 from hidden states + primary (n+1)
+            draft_logits = model.mtp_forward(
+                hidden_states[:, -1:, :],
+                primary_tokens[:, None],
+                mtp_cache=None,
+            )
+            draft_logits = draft_logits[:, -1, :]
+            draft_logprobs = draft_logits - mx.logsumexp(
+                draft_logits, axis=-1, keepdims=True
+            )
+            draft_tokens = _draft_sampler(draft_logprobs)
+
+            # Always-advance: feed [primary, draft] and let cache advance.
+            #
+            # Hybrid models (e.g. Qwen3-Next) mix attention (KVCache) and
+            # recurrent layers (MambaCache/DeltaRNN).  KVCache supports
+            # trim(1) to undo the draft token on reject, but recurrent
+            # state is irreversible — rejected drafts permanently pollute
+            # the RNN state, causing progressive output corruption.
+            #
+            # For hybrid models we snapshot recurrent state before verify
+            # and on reject: trim KV by 2 (remove both P and D), restore
+            # RNN snapshot, then re-advance with just P so both cache
+            # types end up consistent at [..., P].
+            # Skip RNN snapshots in optimistic mode — it never rejects,
+            # so the copies are wasted (~147 MB/step of lazy graph nodes
+            # that prevent pre-verify Metal buffers from being freed).
+            _rnn_snapshots = {}
+            if not optimistic:
+                for _ci, _c in enumerate(prompt_cache):
+                    if not (hasattr(_c, "is_trimmable") and _c.is_trimmable()):
+                        if hasattr(_c, "state"):
+                            _rnn_snapshots[_ci] = [
+                                s.copy() if s is not None else None for s in _c.state
+                            ]
+
+            verify_input = mx.concatenate(
+                [primary_tokens[:, None], draft_tokens[:, None]], axis=1
+            )
+            verify_output = model(verify_input, cache=prompt_cache, return_hidden=True)
+            if isinstance(verify_output, tuple):
+                verify_logits, verify_hidden = verify_output
+            else:
+                verify_logits = verify_output
+                verify_hidden = None
+
+            if optimistic:
+                # --- OPTIMISTIC: always accept, zero sync ---
+                if verify_hidden is not None:
+                    _skip_state[0] = {
+                        "logits": verify_logits[:, 1, :],
+                        "hidden": verify_hidden[:, -1:, :],
+                    }
+                    verify_lp = verify_logits[:, 0, :] - mx.logsumexp(
+                        verify_logits[:, 0, :], axis=-1, keepdims=True
+                    )
+                    mx.async_eval(
+                        _skip_state[0]["logits"],
+                        _skip_state[0]["hidden"],
+                        draft_tokens,
+                        verify_lp,
+                    )
+                    for e in range(batch_size):
+                        uid = current_uids[e]
+                        _deferred_drafts[uid] = {
+                            "token_array": draft_tokens[e : e + 1],
+                            "logprobs": verify_lp[e],
+                        }
+                else:
+                    _skip_state[0] = None
+                _mtp_stats["accepted"] += 1
+            else:
+                # --- VERIFIED MODE: single eval + Python comparison ---
+                verify_pred = mx.argmax(verify_logits[:, 0, :], axis=-1)
+                mx.eval(verify_pred, draft_tokens)
+                pred_list = verify_pred.tolist()
+                draft_list = draft_tokens.tolist()
+                all_accepted = pred_list == draft_list
+
+                if all_accepted and verify_hidden is not None:
+                    # --- ACCEPT ---
+                    _skip_state[0] = {
+                        "logits": verify_logits[:, 1, :],
+                        "hidden": verify_hidden[:, -1:, :],
+                    }
+                    mx.async_eval(_skip_state[0]["logits"], _skip_state[0]["hidden"])
+                    verify_lp = verify_logits[:, 0, :] - mx.logsumexp(
+                        verify_logits[:, 0, :], axis=-1, keepdims=True
+                    )
+                    for e in range(batch_size):
+                        uid = current_uids[e]
+                        _deferred_drafts[uid] = {
+                            "token": draft_list[e],
+                            "logprobs": verify_lp[e],
+                        }
+                    _mtp_stats["accepted"] += 1
+
+                else:
+                    # --- REJECT (always-advance) ---
+                    if _rnn_snapshots:
+                        # Hybrid model: undo the entire verify pass
+                        # (both P and D) for all cache types, then
+                        # re-advance with just P for a consistent state.
+                        for c in prompt_cache:
+                            if (
+                                hasattr(c, "is_trimmable")
+                                and c.is_trimmable()
+                                and hasattr(c, "trim")
+                            ):
+                                c.trim(2)
+                        for _ci, _snap in _rnn_snapshots.items():
+                            prompt_cache[_ci].state = _snap
+                        # Re-advance with primary only — both KV and RNN
+                        # now advance by exactly 1 (the primary token).
+                        rerun_out = model(
+                            primary_tokens[:, None],
+                            cache=prompt_cache,
+                            return_hidden=True,
+                        )
+                        if isinstance(rerun_out, tuple):
+                            rerun_logits, rerun_hidden = rerun_out
+                        else:
+                            rerun_logits = rerun_out
+                            rerun_hidden = None
+                        if rerun_hidden is not None:
+                            _skip_state[0] = {
+                                "logits": rerun_logits[:, -1, :],
+                                "hidden": rerun_hidden[:, -1:, :],
+                            }
+                            mx.async_eval(
+                                _skip_state[0]["logits"],
+                                _skip_state[0]["hidden"],
+                            )
+                        else:
+                            _skip_state[0] = None
+                    else:
+                        # Pure attention model: simple trim(1) is enough.
+                        for c in prompt_cache:
+                            if (
+                                hasattr(c, "is_trimmable")
+                                and c.is_trimmable()
+                                and hasattr(c, "trim")
+                            ):
+                                c.trim(1)
+                        if verify_hidden is not None:
+                            _skip_state[0] = {
+                                "logits": verify_logits[:, 0, :],
+                                "hidden": verify_hidden[:, 0:1, :],
+                            }
+                            mx.async_eval(
+                                _skip_state[0]["logits"],
+                                _skip_state[0]["hidden"],
+                            )
+                        else:
+                            _skip_state[0] = None
+                    for uid in current_uids:
+                        _deferred_drafts.pop(uid, None)
+                    _mtp_stats["rejected"] += 1
+
+        except Exception as e:
+            logger.debug(f"[MTP] draft/verify failed: {e}")
+            _skip_state[0] = None
+            _mtp_stats["errors"] += 1
+
+        return primary_tokens, list(logprobs)
+
+    # Wrap _next() to emit deferred MTP drafts after each primary token.
+    # This works regardless of whether _chunked_next or original _next is
+    # the current _next implementation, because it sits at the top level.
+    # Store as attribute so it's always the correct reference, even after
+    # BatchGenerator recreation.
+    batch_gen._inner_next = batch_gen._next
+
+    def _mtp_next(self=batch_gen):
+        """Wrapper around _next that emits deferred MTP draft tokens.
+
+        After each primary token, if the previous step's MTP draft was
+        accepted, it is emitted as an additional response.
+        """
+        # Clear stale MTP state when no batch is active.
+        # This prevents skip_state/deferred_drafts from a finished request
+        # from leaking into the next request and causing stale computation
+        # graph references on generation_stream.
+        if self.active_batch is None:
+            _skip_state[0] = None
+            _deferred_drafts.clear()
+
+        # Save deferred drafts from PREVIOUS step before _inner_next
+        # runs _mtp_step, which may store NEW deferred drafts.
+        prev_deferred = {}
+        if self.active_batch is not None:
+            for uid in self.active_batch.uids:
+                if uid in _deferred_drafts:
+                    prev_deferred[uid] = _deferred_drafts.pop(uid)
+
+        # Run the inner _next (original or chunked) — calls _mtp_step
+        responses = self._inner_next()
+
+        if not prev_deferred or not responses:
+            return responses
+
+        # Augment responses with deferred drafts from the previous step.
+        # The Response from _next reports the OLD batch.y (the primary
+        # from the *previous* _step call). The deferred draft follows
+        # that primary in the token stream, so emit it AFTER the primary.
+        augmented = []
+        draft_end_uids = set()
+        for r in responses:
+            uid = r.uid
+
+            # Emit the primary response first
+            augmented.append(r)
+
+            if r.finish_reason is not None:
+                # Sequence ended with primary — discard any pending draft
+                _deferred_drafts.pop(uid, None)
+                prev_deferred.pop(uid, None)
+                continue
+
+            # Emit deferred draft AFTER its primary
+            if uid in prev_deferred:
+                draft_info = prev_deferred.pop(uid)
+                if "token" in draft_info:
+                    draft_t = draft_info["token"]
+                else:
+                    draft_t = draft_info["token_array"].item()
+                draft_lp = draft_info["logprobs"]
+
+                if draft_t in self.stop_tokens:
+                    augmented.append(
+                        self.Response(uid, draft_t, draft_lp, "stop", None)
+                    )
+                    draft_end_uids.add(uid)
+                else:
+                    draft_finish = None
+                    batch = self.active_batch
+                    if batch is not None:
+                        for e, bu in enumerate(batch.uids):
+                            if bu == uid:
+                                batch.num_tokens[e] += 1
+                                batch.tokens[e] = mx.concatenate(
+                                    (batch.tokens[e], mx.array([draft_t]))
+                                )
+                                if batch.num_tokens[e] >= batch.max_tokens[e]:
+                                    draft_finish = "length"
+                                    draft_end_uids.add(uid)
+                                break
+
+                    draft_cache_out = None
+                    if draft_finish is not None and batch is not None:
+                        for e, bu in enumerate(batch.uids):
+                            if bu == uid:
+                                draft_cache_out = batch.extract_cache(e)
+                                break
+
+                    augmented.append(
+                        self.Response(
+                            uid, draft_t, draft_lp, draft_finish, draft_cache_out
+                        )
+                    )
+
+        # Remove sequences that finished due to draft tokens
+        if draft_end_uids and self.active_batch is not None:
+            keep = [
+                e
+                for e, u in enumerate(self.active_batch.uids)
+                if u not in draft_end_uids
+            ]
+            if keep:
+                self.active_batch.filter(keep)
+            else:
+                self.active_batch = None
+
+        return augmented
+
+    batch_gen._step = _mtp_step
+    batch_gen._next = _mtp_next
+
+    mode_str = "optimistic (no verify)" if optimistic else "always-advance"
+    logger.info(
+        f"[MTP] installed with num_draft_tokens={num_draft_tokens}, " f"{mode_str} mode"
+    )
 
 
 class Scheduler:
@@ -513,6 +1131,9 @@ class Scheduler:
 
         # Detect if tokenizer is a processor (MLLM) and get the actual tokenizer
         self._actual_tokenizer = self._get_actual_tokenizer(tokenizer)
+
+        # Per-request streaming detokenizers for UTF-8-safe incremental decode
+        self._detokenizer_pool: Dict[str, Any] = {}
 
         # Request management - following vLLM's design
         self.waiting: deque[Request] = deque()  # Waiting queue (FCFS)
@@ -554,6 +1175,10 @@ class Scheduler:
                 cache_config = MemoryCacheConfig(
                     max_memory_mb=self.config.cache_memory_mb,
                     max_memory_percent=self.config.cache_memory_percent,
+                    kv_quantize=self.config.kv_cache_quantization,
+                    kv_bits=self.config.kv_cache_quantization_bits,
+                    kv_group_size=self.config.kv_cache_quantization_group_size,
+                    kv_min_quantize_tokens=self.config.kv_cache_min_quantize_tokens,
                 )
                 self.memory_aware_cache = MemoryAwarePrefixCache(
                     model=model,
@@ -563,6 +1188,22 @@ class Scheduler:
                     f"Memory-aware cache enabled: "
                     f"limit={self.memory_aware_cache.memory_limit_mb:.1f}MB"
                 )
+
+                # Attach SSD tier if configured
+                self._ssd_tier: Optional[SSDCacheTier] = None
+                if self.config.ssd_cache_dir is not None:
+                    ssd_config = SSDCacheConfig(
+                        cache_dir=self.config.ssd_cache_dir,
+                        max_size_gb=self.config.ssd_cache_max_gb,
+                    )
+                    self._ssd_tier = SSDCacheTier(ssd_config)
+                    self._ssd_tier.start_writer()
+                    self._ssd_tier.reconcile()
+                    self.memory_aware_cache.set_ssd_tier(self._ssd_tier)
+                    logger.info(
+                        f"SSD cache tier enabled: dir={self.config.ssd_cache_dir}, "
+                        f"max={self.config.ssd_cache_max_gb}GB"
+                    )
             else:
                 # Use legacy entry-count based prefix cache
                 self.prefix_cache = PrefixCacheManager(
@@ -609,6 +1250,17 @@ class Scheduler:
         Decode token IDs to text, handling both tokenizers and processors.
         """
         return self._actual_tokenizer.decode(token_ids)
+
+    def _get_detokenizer(self, request_id: str) -> Any:
+        """Get or create a streaming detokenizer for a request."""
+        if request_id not in self._detokenizer_pool:
+            detok = NaiveStreamingDetokenizer(self._actual_tokenizer)
+            self._detokenizer_pool[request_id] = detok
+        return self._detokenizer_pool[request_id]
+
+    def _cleanup_detokenizer(self, request_id: str) -> None:
+        """Remove the streaming detokenizer for a finished request."""
+        self._detokenizer_pool.pop(request_id, None)
 
     def _get_stop_tokens(self) -> Set[int]:
         """Get stop token IDs from tokenizer or processor."""
@@ -662,28 +1314,40 @@ class Scheduler:
             prefill_batch_size=self.config.prefill_batch_size,
             completion_batch_size=self.config.completion_batch_size,
             prefill_step_size=self.config.prefill_step_size,
-            prompt_progress_callback=_prefill_progress,
+        )
+        # Set callback as attribute — used by _install_chunked_prefill
+        # monkey-patch. Not a BatchGenerator constructor parameter.
+        bg.prompt_progress_callback = _prefill_progress
+
+        # Install chunked prefill only when explicitly configured.
+        # memory_aware_cache fetch/store works independently; the mid-prefill
+        # save callback is an optimisation, not a requirement.
+        # When chunked_prefill_tokens == 0 (the default), honour the user's
+        # intent — do NOT silently re-enable chunked prefill just because
+        # memory_aware_cache is active (see #178).
+        chunked_budget = self.config.chunked_prefill_tokens
+        need_chunked = chunked_budget > 0
+
+        # The chunked prefill monkey-patch relies on BatchGenerator internals
+        # (_process_prompts, active_batch, _step, etc.) that were refactored
+        # in mlx-lm 0.31.x.  Skip gracefully when the required API is absent.
+        chunked_compatible = hasattr(bg, "_process_prompts") and hasattr(
+            bg, "active_batch"
         )
 
-        # Install chunked prefill when explicitly configured OR when
-        # memory-aware cache is active (needed for prefix_boundary saves
-        # in agentic multi-turn workloads with hybrid Mamba+Transformer models).
-        chunked_budget = self.config.chunked_prefill_tokens
-        need_chunked = chunked_budget > 0 or self.memory_aware_cache is not None
-        if need_chunked:
-            if chunked_budget <= 0:
-                # No explicit budget — use a very large value so normal
-                # prompts pass through unchanged.  Prefix boundary splits
-                # still trigger via _needs_boundary_split.
-                chunked_budget = 999_999
+        prompt_cache_cb = None
+        if self.memory_aware_cache is not None:
+            prompt_cache_cb = self._make_prompt_cache_save_callback()
+
+        if need_chunked and chunked_compatible:
+            # Full chunked prefill with mid-prefill saves and prompt cache
+            # save wired through the chunked next() and _process_prompts
+            # monkey-patches inside _install_chunked_prefill.
             mid_prefill_cb = None
             save_interval = self.config.mid_prefill_save_interval
             if save_interval > 0 and self.memory_aware_cache is not None:
                 mid_prefill_cb = self._make_mid_prefill_save_callback(save_interval)
                 logger.info(f"[mid_prefill_cache] enabled, interval={save_interval}")
-            prompt_cache_cb = None
-            if self.memory_aware_cache is not None:
-                prompt_cache_cb = self._make_prompt_cache_save_callback()
             _install_chunked_prefill(
                 bg,
                 chunked_budget,
@@ -693,6 +1357,35 @@ class Scheduler:
                 uid_to_request_id=self.uid_to_request_id,
                 requests=self.requests,
             )
+        elif need_chunked and not chunked_compatible:
+            logger.warning(
+                "Chunked prefill disabled: mlx-lm BatchGenerator lacks required "
+                "internals (_process_prompts, active_batch). Upgrade mlx-lm or "
+                "check compatibility."
+            )
+
+        # When chunked prefill is off but memory_aware_cache is active,
+        # install the lightweight _process_prompts hook so prompt-only
+        # cache entries are still captured.  This is the only safe capture
+        # point for hybrid Mamba+Transformer models (#178).
+        if not need_chunked and prompt_cache_cb is not None:
+            if hasattr(bg, "_process_prompts"):
+                _install_prompt_cache_save(bg, prompt_cache_cb)
+
+        # Install MTP if the model supports it
+        if self.config.enable_mtp:
+            if hasattr(self.model, "mtp") and self.model.mtp is not None:
+                _install_mtp(
+                    bg,
+                    model=self.model,
+                    num_draft_tokens=self.config.mtp_num_draft_tokens,
+                    optimistic=self.config.mtp_optimistic,
+                )
+            else:
+                logger.warning(
+                    "[MTP] --enable-mtp is set but model has no MTP head "
+                    "(model.mtp is None). MTP will be disabled."
+                )
 
         return bg
 
@@ -718,12 +1411,19 @@ class Scheduler:
                 return
 
             prompt_tokens = list(request.prompt_token_ids)
+            # Trim cache by 1 so the stored KV has offset = N-1.
+            # On exact fetch the scheduler sends the last prompt token
+            # for reprocessing (lines 1872-1877).  Without this trim
+            # the last token would be placed at position N instead of N-1.
+            from .memory_cache import _trim_cache_offset
+
+            trimmed_cache = _trim_cache_offset(extracted_cache, 1)
             _t0 = _time.monotonic()
             # evict_prefixes=False: keep mid-prefill boundary entries so
             # that future requests with the same prefix but different
             # suffix get a prefix cache hit (critical for agentic multi-turn).
             stored = self.memory_aware_cache.store(
-                prompt_tokens, extracted_cache, evict_prefixes=False
+                prompt_tokens, trimmed_cache, evict_prefixes=False
             )
             _dt = _time.monotonic() - _t0
             if stored:
@@ -1111,6 +1811,14 @@ class Scheduler:
                     f"prompt_tokens={len(request.prompt_token_ids)} "
                     f"time={_fetch_dt:.3f}s entries={len(self.memory_aware_cache._entries)}"
                 )
+                # Check SSD tier for cold-tier hit
+                if hasattr(self, "_ssd_tier") and self._ssd_tier is not None:
+                    ssd_candidate = self.memory_aware_cache.check_ssd(
+                        request.prompt_token_ids
+                    )
+                    if ssd_candidate is not None:
+                        request.cache_hit_type = "ssd_pending"
+                        request._ssd_candidate = ssd_candidate
         elif self.prefix_cache is not None:
             # Use legacy prefix cache
             cache, remaining = self.prefix_cache.fetch_cache(request.prompt_token_ids)
@@ -1207,6 +1915,7 @@ class Scheduler:
         if request is not None:
             request.set_finished(RequestStatus.FINISHED_ABORTED)
         self.finished_req_ids.add(request_id)
+        self._cleanup_detokenizer(request_id)
 
         # Flush Metal encoders after removing arrays from batch
         mx.clear_cache()
@@ -1238,6 +1947,12 @@ class Scheduler:
         Returns:
             List of requests that were scheduled
         """
+        # Attempt synchronous SSD promotion for any ssd_pending requests
+        # before scheduling. This keeps SSD I/O out of fetch() while
+        # avoiding engine modifications.
+        if hasattr(self, "_ssd_tier") and self._ssd_tier is not None:
+            self._try_promote_ssd_pending()
+
         scheduled = []
 
         while self.waiting and len(self.running) < self.config.max_num_seqs:
@@ -1279,15 +1994,43 @@ class Scheduler:
                 request.remaining_tokens = request.prompt_token_ids
                 tokens_to_process = request.prompt_token_ids
 
+            # Build per-request logits_processors from repetition_penalty and
+            # any caller-supplied extras (e.g. JSON schema constrained
+            # decoding).
+            rep_penalty = request.sampling_params.repetition_penalty
+            extra_lp = request.sampling_params.logits_processors or []
+            combined_lp: list = []
+            if rep_penalty and rep_penalty != 1.0:
+                combined_lp.extend(
+                    make_logits_processors(repetition_penalty=rep_penalty)
+                )
+                logger.info(
+                    f"[rep_penalty] request={request.request_id[:12]} "
+                    f"penalty={rep_penalty}"
+                )
+            if extra_lp:
+                combined_lp.extend(extra_lp)
+                logger.info(
+                    f"[logits_proc] request={request.request_id[:12]} "
+                    f"extra_processors={len(extra_lp)}"
+                )
+            lp = combined_lp
+
             # Insert into BatchGenerator with optional cache.
             # Wrap in try/except: if cache shapes are incompatible
             # (e.g. stale entry after BatchGenerator recreation),
             # fall back to no-cache insert instead of crashing.
+            insert_kwargs = {
+                "max_tokens": [request.sampling_params.max_tokens],
+                "caches": [cache_to_use] if cache_to_use else None,
+                # Always pass logits_processors (even empty list) so that
+                # mlx_lm BatchGenerator never stores None per-sequence.
+                "logits_processors": [lp] if lp else [[]],
+            }
             try:
                 uids = self.batch_generator.insert(
                     [tokens_to_process],
-                    max_tokens=[request.sampling_params.max_tokens],
-                    caches=[cache_to_use] if cache_to_use else None,
+                    **insert_kwargs,
                 )
             except Exception as e:
                 if cache_to_use is not None:
@@ -1300,10 +2043,10 @@ class Scheduler:
                     request.cached_tokens = 0
                     request.remaining_tokens = request.prompt_token_ids
                     tokens_to_process = request.prompt_token_ids
+                    insert_kwargs["caches"] = None
                     uids = self.batch_generator.insert(
                         [tokens_to_process],
-                        max_tokens=[request.sampling_params.max_tokens],
-                        caches=None,
+                        **insert_kwargs,
                     )
                 else:
                     raise
@@ -1324,11 +2067,16 @@ class Scheduler:
                     else ""
                 )
                 tokens_to_prefill = len(tokens_to_process)
+                rep_info = (
+                    f" rep_penalty={rep_penalty}"
+                    if rep_penalty and rep_penalty != 1.0
+                    else ""
+                )
                 logger.info(
                     f"[schedule] request={request.request_id[:12]} uid={uid} "
                     f"prompt_tokens={request.num_prompt_tokens} "
                     f"tokens_to_prefill={tokens_to_prefill}{cache_info} "
-                    f"max_tokens={request.sampling_params.max_tokens} "
+                    f"max_tokens={request.sampling_params.max_tokens}{rep_info} "
                     f"running={len(self.running)} waiting={len(self.waiting)}"
                 )
 
@@ -1367,11 +2115,13 @@ class Scheduler:
 
                 request.first_token_time = _time.time()
 
-            # Decode the new token (skip stop tokens — they are not content)
+            # Decode the new token using streaming detokenizer (UTF-8 safe)
             if response.finish_reason == "stop":
                 new_text = ""
             else:
-                new_text = self._decode_tokens([response.token])
+                detok = self._get_detokenizer(request_id)
+                detok.add_token(response.token)
+                new_text = detok.last_segment
 
             # Create output
             output = RequestOutput(
@@ -1394,9 +2144,15 @@ class Scheduler:
                 output.finish_reason = response.finish_reason
                 finished_ids.add(request_id)
 
-                # Decode full output
-                output.output_text = self._decode_tokens(request.output_token_ids)
+                # Finalize streaming detokenizer and get full output
+                detok = self._detokenizer_pool.get(request_id)
+                if detok is not None:
+                    detok.finalize()
+                    output.output_text = detok.text
+                else:
+                    output.output_text = self._decode_tokens(request.output_token_ids)
                 request.output_text = output.output_text
+                self._cleanup_detokenizer(request_id)
 
                 # Extract cache for future reuse (critical for agentic multi-turn)
                 if hasattr(response, "prompt_cache"):
@@ -1515,6 +2271,10 @@ class Scheduler:
                                 f"cache_entries={len(self.memory_aware_cache._entries)} "
                                 f"cache_mem={self.memory_aware_cache._current_memory / 1e6:.0f}MB"
                             )
+                            # Release the original FP16 cache reference so
+                            # memory can be reclaimed (the quantized copy
+                            # lives inside the prefix cache now).
+                            request._extracted_cache = None
                         except Exception as e:
                             logger.debug(
                                 f"Failed to store memory-aware cache for {request_id}: {e}"
@@ -1604,6 +2364,44 @@ class Scheduler:
 
         logger.info("Cache recovery completed")
 
+    def _recover_from_generation_error(self) -> Set[str]:
+        """Recover from fatal generation error (OOM, Metal crash).
+
+        Aborts all running requests and resets batch state.
+        Unlike cache corruption recovery, does NOT reschedule —
+        the request that OOMed would just OOM again.
+
+        Returns:
+            Set of aborted request IDs.
+        """
+        # Close batch generator (clears _partial state, active_batch)
+        self._close_batch_generator()
+        self._current_sampler_params = None
+
+        # Abort all running requests
+        aborted_ids: Set[str] = set()
+        for request_id in list(self.running):
+            request = self.running.get(request_id)
+            if request is not None:
+                request.set_finished(RequestStatus.FINISHED_ABORTED)
+            aborted_ids.add(request_id)
+            self.finished_req_ids.add(request_id)
+        self.running.clear()
+        self._detokenizer_pool.clear()
+
+        # Clear UID mappings (batch generator is gone)
+        self.request_id_to_uid.clear()
+        self.uid_to_request_id.clear()
+
+        # Release Metal memory
+        mx.clear_cache()
+
+        logger.warning(
+            f"[generation_error_recovery] aborted {len(aborted_ids)} running requests, "
+            f"batch generator closed, Metal cache cleared"
+        )
+        return aborted_ids
+
     def _reschedule_running_requests(self) -> None:
         """Move running requests back to waiting queue for retry."""
         count = len(self.running)
@@ -1654,8 +2452,15 @@ class Scheduler:
 
                 # Run generation step if we have running requests
                 if self.batch_generator is not None and self.running:
-                    responses = self.batch_generator.next()
+                    result = self.batch_generator.next()
                     output.has_work = True
+
+                    # mlx-lm >=0.31.x returns (prompt_responses, generation_responses);
+                    # older versions returned a flat list.
+                    if isinstance(result, tuple):
+                        responses = result[1]  # generation_responses only
+                    else:
+                        responses = result
 
                     if responses:
                         outputs, finished_ids = self._process_batch_responses(responses)
@@ -1687,16 +2492,49 @@ class Scheduler:
                 else:
                     raise
             except Exception as e:
-                logger.error(f"Error in batch generation step: {e}")
-                raise
+                import traceback
+
+                logger.error(
+                    f"Error in batch generation step: {e}\n{traceback.format_exc()}"
+                )
+                # Recover from fatal errors (OOM, Metal crash) instead of
+                # re-raising, which would cause infinite loop in engine_core.
+                aborted_ids = self._recover_from_generation_error()
+                for rid in aborted_ids:
+                    output.outputs.append(
+                        RequestOutput(
+                            request_id=rid,
+                            finished=True,
+                            finish_reason="error",
+                        )
+                    )
+                output.finished_request_ids = aborted_ids
+                break
 
         # Clear finished tracking for next step
         old_finished = self.finished_req_ids
         self.finished_req_ids = set()
 
-        # Periodically clear Metal cache to prevent memory accumulation
+        # Adaptive interval: scale inversely with concurrency to prevent
+        # Metal resource handle exhaustion under high-concurrency workloads.
+        active_seqs = len(self.running)
+        min_interval = max(4, self._clear_cache_interval // 4)
+        effective_interval = max(
+            min_interval, self._clear_cache_interval // max(1, active_seqs // 8)
+        )
+
         self._step_count += 1
-        if self._step_count % self._clear_cache_interval == 0:
+        if self._step_count % effective_interval == 0:
+            # Evaluate batch tokens to collapse lazy concatenation chains
+            if (
+                self.batch_generator is not None
+                and hasattr(self.batch_generator, "active_batch")
+                and self.batch_generator.active_batch is not None
+                and hasattr(self.batch_generator.active_batch, "tokens")
+            ):
+                tokens = self.batch_generator.active_batch.tokens
+                if tokens:
+                    mx.eval(*tokens)
             mx.clear_cache()
 
         # Periodically log memory stats for monitoring
@@ -1845,6 +2683,7 @@ class Scheduler:
         self.finished_req_ids.clear()
         self.request_id_to_uid.clear()
         self.uid_to_request_id.clear()
+        self._detokenizer_pool.clear()
         self._close_batch_generator()
         self._current_sampler_params = None
 
@@ -1855,6 +2694,9 @@ class Scheduler:
             self.memory_aware_cache.clear()
         if self.prefix_cache is not None:
             self.prefix_cache.clear()
+
+        # Close SSD tier on reset
+        self.close_ssd_tier()
 
     def deep_reset(self) -> None:
         """
@@ -1903,3 +2745,216 @@ class Scheduler:
             return self.memory_aware_cache.load_from_disk(cache_dir)
         logger.info("[cache_persist] no memory-aware cache to load into")
         return 0
+
+    def clear_prefix_cache(self) -> None:
+        """Clear the in-memory prefix cache (keeps disk cache untouched)."""
+        if self.memory_aware_cache is not None and hasattr(
+            self.memory_aware_cache, "clear"
+        ):
+            self.memory_aware_cache.clear()
+            logger.info("[clear_prefix_cache] memory-aware cache cleared")
+            return
+        if self.prefix_cache is not None and hasattr(self.prefix_cache, "clear"):
+            self.prefix_cache.clear()
+            logger.info("[clear_prefix_cache] prefix cache cleared")
+
+    def close_ssd_tier(self) -> None:
+        """Shut down the SSD cache tier if present."""
+        if hasattr(self, "_ssd_tier") and self._ssd_tier is not None:
+            self._ssd_tier.close()
+            self._ssd_tier = None
+            logger.info("SSD cache tier closed")
+
+    def _try_promote_ssd_pending(self) -> None:
+        """Attempt synchronous SSD promotion for waiting requests tagged ssd_pending.
+
+        Called from _schedule_waiting() before requests are moved to running.
+        Reads SSD entries synchronously (disk I/O stays out of fetch() per spec).
+        """
+        for request in self.waiting:
+            if getattr(request, "cache_hit_type", None) != "ssd_pending":
+                continue
+
+            candidate = getattr(request, "_ssd_candidate", None)
+            if candidate is None:
+                continue
+
+            memory_bytes = candidate["memory_bytes"]
+
+            # Check RAM budget availability
+            if self.memory_aware_cache is None:
+                request.cache_hit_type = "miss"
+                continue
+
+            if (
+                self.memory_aware_cache._current_memory + memory_bytes
+                > self.memory_aware_cache._max_memory
+            ):
+                self._ssd_tier._stats.promotion_failures += 1
+                request.cache_hit_type = "miss"
+                logger.info(
+                    f"[ssd_promote] request={request.request_id[:12]} "
+                    f"budget denied ({memory_bytes} bytes)"
+                )
+                continue
+
+            # Tentatively reserve budget
+            self.memory_aware_cache._current_memory += memory_bytes
+
+            # Use the SSD entry's actual token count for read and store,
+            # NOT the full prompt tokens. For prefix hits these differ.
+            matched_count = candidate["matched_tokens"]
+            matched_tokens = tuple(request.prompt_token_ids[:matched_count])
+
+            try:
+                cache_layers = self._ssd_tier._read_entry(
+                    matched_tokens, candidate["file_path"]
+                )
+            except Exception:
+                self.memory_aware_cache._current_memory -= memory_bytes
+                self._ssd_tier._stats.promotion_failures += 1
+                request.cache_hit_type = "miss"
+                logger.exception(
+                    f"[ssd_promote] request={request.request_id[:12]} "
+                    f"disk read failed"
+                )
+                continue
+
+            if cache_layers is None:
+                self.memory_aware_cache._current_memory -= memory_bytes
+                self._ssd_tier._stats.promotion_failures += 1
+                request.cache_hit_type = "miss"
+                continue
+
+            # Release tentative budget (store() will account properly)
+            self.memory_aware_cache._current_memory -= memory_bytes
+
+            # Reconstruct and store under the matched prefix tokens
+            reconstructed = self._reconstruct_ssd_layers(cache_layers)
+            if reconstructed is None:
+                request.cache_hit_type = "miss"
+                continue
+
+            self.memory_aware_cache.store(
+                list(matched_tokens), reconstructed, evict_prefixes=False
+            )
+
+            request.prompt_cache = reconstructed
+            request.cached_tokens = matched_count
+            request.remaining_tokens = request.prompt_token_ids[matched_count:]
+            request.cache_hit_type = "ssd_hit"
+
+            self._ssd_tier._stats.ssd_hits += 1
+            self._ssd_tier._index.touch(matched_tokens)
+
+            logger.info(
+                f"[ssd_promote] request={request.request_id[:12]} "
+                f"{candidate['match_type']} promote: {matched_count}/{len(request.prompt_token_ids)} tokens from SSD, "
+                f"{len(request.remaining_tokens)} remaining"
+            )
+
+    async def promote_from_ssd(self, request) -> bool:
+        """Promote a cold-tier cache entry for a request (async version).
+
+        Alternative to _try_promote_ssd_pending() for callers with an
+        async event loop. Uses asyncio.to_thread for non-blocking disk I/O.
+
+        Returns True if promotion succeeded and request was updated.
+        """
+        if not hasattr(self, "_ssd_tier") or self._ssd_tier is None:
+            return False
+
+        candidate = getattr(request, "_ssd_candidate", None)
+        if candidate is None:
+            return False
+
+        def reserve_budget(nbytes: int) -> bool:
+            """Tentatively reserve RAM budget for promotion."""
+            if self.memory_aware_cache is None:
+                return False
+            if (
+                self.memory_aware_cache._current_memory + nbytes
+                > self.memory_aware_cache._max_memory
+            ):
+                return False
+            self.memory_aware_cache._current_memory += nbytes
+            return True
+
+        def release_budget(nbytes: int) -> None:
+            """Release tentatively reserved budget on failure."""
+            if self.memory_aware_cache is not None:
+                self.memory_aware_cache._current_memory -= nbytes
+
+        # Use matched token count, not full prompt, for prefix hits
+        matched_count = candidate.get("matched_tokens", len(request.prompt_token_ids))
+        matched_tokens = tuple(request.prompt_token_ids[:matched_count])
+
+        cache_layers = await self._ssd_tier.async_promote(
+            matched_tokens, reserve_budget, release_budget
+        )
+
+        if cache_layers is None:
+            request.cache_hit_type = "miss"
+            return False
+
+        # Release tentative budget — store() will account properly
+        release_budget(candidate["memory_bytes"])
+
+        # Reconstruct cache objects from deserialized layer dicts
+        reconstructed = self._reconstruct_ssd_layers(cache_layers)
+        if reconstructed is None:
+            request.cache_hit_type = "miss"
+            return False
+
+        # Store in RAM cache under the matched prefix tokens
+        self.memory_aware_cache.store(
+            list(matched_tokens), reconstructed, evict_prefixes=False
+        )
+
+        request.prompt_cache = reconstructed
+        request.cached_tokens = matched_count
+        request.remaining_tokens = request.prompt_token_ids[matched_count:]
+        request.cache_hit_type = "ssd_hit"
+
+        logger.info(
+            f"[ssd_promote] request={request.request_id[:12]} "
+            f"{candidate.get('match_type', 'exact')} promote: "
+            f"{matched_count}/{len(request.prompt_token_ids)} tokens from SSD, "
+            f"{len(request.remaining_tokens)} remaining"
+        )
+        return True
+
+    def _reconstruct_ssd_layers(self, layer_dicts: list[dict]) -> list | None:
+        """Reconstruct cache objects from deserialized layer dicts.
+
+        Converts numpy arrays back to MLX arrays and creates KVCache objects.
+        """
+        try:
+            from mlx_lm.models.cache import KVCache
+
+            result = []
+            for ld in layer_dicts:
+                if "keys" in ld and "values" in ld:
+                    kv = KVCache()
+                    kv.keys = mx.array(ld["keys"])
+                    kv.values = mx.array(ld["values"])
+                    kv.offset = ld["offset"]
+                    for attr in ("max_size", "keep", "step", "_idx"):
+                        if attr in ld:
+                            setattr(kv, attr, ld[attr])
+                    result.append(kv)
+                elif "state" in ld:
+                    # ArraysCache — need to wrap in a compatible object
+                    state_arrays = [mx.array(a) for a in ld["state"]]
+                    # Create a simple namespace-like object
+                    layer_obj = type("ArraysCacheLayer", (), {"state": state_arrays})()
+                    result.append(layer_obj)
+                else:
+                    logger.warning(
+                        f"[ssd_promote] unknown layer dict format: {list(ld.keys())}"
+                    )
+                    return None
+            return result
+        except Exception as e:
+            logger.warning(f"[ssd_promote] reconstruction failed: {e}")
+            return None
